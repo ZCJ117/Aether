@@ -19,7 +19,8 @@ import java.sql.Statement;
  * {@code data/sql/V1__baseline.sql}（canonical 基线：认证/审计/会话/记忆）
  * → {@code data/sql/V3__audit_log.sql}（t_audit_log 增量索引）
  * → {@code data/sql/V5__p1_messaging_and_memory.sql}（P1 增量：event_id/archived/content_bigram/
- * dashboard_stats/aether_processed_event）——迁移文件与生产手工迁移同源，
+ * dashboard_stats/aether_processed_event）
+ * → {@code data/sql/V6__memory_lifecycle_v2.sql}（V2 增量：kind/durability/superseded）——迁移文件与生产手工迁移同源，
  * 表结构演进有真实数据库回归防线（新增迁移时在此追加执行即可）。</p>
  *
  * <p>运行方式：{@code mvn verify -Pintegration}（failsafe，需 Docker；CI 中独立 job 执行）。</p>
@@ -31,6 +32,7 @@ public abstract class AbstractPgIT {
             Path.of("..", "data", "sql", "V1__baseline.sql"),
             Path.of("..", "data", "sql", "V3__audit_log.sql"),
             Path.of("..", "data", "sql", "V5__p1_messaging_and_memory.sql"),
+            Path.of("..", "data", "sql", "V6__memory_lifecycle_v2.sql"),
     };
 
     static final PostgreSQLContainer<?> PG = new PostgreSQLContainer<>(

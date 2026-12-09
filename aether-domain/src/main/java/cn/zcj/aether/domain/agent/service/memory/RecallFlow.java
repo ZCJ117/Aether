@@ -26,6 +26,10 @@ public class RecallFlow {
     @Resource
     private VectorStore vectorStore;
 
+    /** V2: 衰减配置（半衰期）—— 未装配时用默认 30 天 */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private cn.zcj.aether.domain.agent.service.memory.core.MemoryProperties memoryProperties;
+
     /** 可选：无 EmbeddingModel 时回退关键词匹配（O11: 统一限定 memoryEmbeddingModel 装配来源） */
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     @org.springframework.beans.factory.annotation.Qualifier("memoryEmbeddingModel")
@@ -196,7 +200,8 @@ public class RecallFlow {
             List<MemorySearchResult> results, String query,
             MemoryFacade.RecallOptions options) {
         for (var result : results) {
-            double recencyScore = computeRecencyScore(result.getRecord().getLastAccessedAt());
+            double recencyScore = computeRecencyScore(
+                result.getRecord().getLastAccessedAt(), result.getRecord().getDurability());
             double importanceScore = result.getRecord().getImportance();
             double weighted = options.semanticWeight() * result.getScore()
                 + options.recencyWeight() * recencyScore
@@ -207,12 +212,26 @@ public class RecallFlow {
         return results.subList(0, Math.min(results.size(), options.maxResults()));
     }
 
-    private double computeRecencyScore(Instant lastAccessed) {
-        long daysAgo = Duration.between(lastAccessed, Instant.now()).toDays();
-        if (daysAgo <= 1) return 1.0;
-        if (daysAgo <= 7) return 0.8;
-        if (daysAgo <= 30) return 0.5;
-        return 0.2;
+    /**
+     * V2: 指数新近度 —— 0.5^(天数 / 半衰期)，与 {@code PgMemoryDecayStore} 归档口径一致。
+     * 阶梯函数（1.0/0.8/0.5/0.2）在 7/30 天处有断崖，指数曲线连续。
+     * momentary 记忆用更短半衰期，避免"召回按 30 天算新鲜、归档按 7 天算过期"的口径分裂。
+     */
+    private double computeRecencyScore(Instant lastAccessed, MemoryRecord.Durability durability) {
+        if (lastAccessed == null) {
+            return 0.0;
+        }
+        double halfLife = 30.0;
+        if (memoryProperties != null && memoryProperties.getDecay() != null) {
+            halfLife = durability == MemoryRecord.Durability.MOMENTARY
+                    ? memoryProperties.getDecay().getMomentaryHalfLifeDays()
+                    : memoryProperties.getDecay().getHalfLifeDays();
+        }
+        if (halfLife <= 0) {
+            return 1.0;
+        }
+        double daysAgo = Math.max(0.0, Duration.between(lastAccessed, Instant.now()).toMinutes() / 1440.0);
+        return Math.pow(0.5, daysAgo / halfLife);
     }
 
     /**

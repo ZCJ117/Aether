@@ -107,8 +107,10 @@ public class MemoryProperties {
         private boolean enabled = true;
         /** 扫描间隔（分钟），<=0 禁用 */
         private int intervalMinutes = 60;
-        /** 新近度半衰期（天）—— last_accessed_at 距今每过 half-life-days，新近分减 1 */
+        /** 新近度半衰期（天）—— 新近度 = 0.5^(距 last_accessed_at 天数 / half-life-days) */
         private double halfLifeDays = 30.0;
+        /** V2: momentary（仅本次对话有效）记忆的半衰期（天），衰减更快 */
+        private double momentaryHalfLifeDays = 7.0;
         /** 保留分阈值，低于则归档（archived=true） */
         private double minRetentionScore = 0.2;
         /** 单轮归档上限（批处理保护） */
@@ -124,12 +126,17 @@ public class MemoryProperties {
         private boolean enabled = true;
         /** 最低重要性（0-1；0.6 ≈ 3/5，对齐路线图"≥3 才入库"） */
         private float minImportance = 0.6f;
+        /** V2: 拒绝 LLM 判定为 chatter（闲聊/寒暄）的内容，不看分数 */
+        private boolean rejectChatter = true;
     }
 
     /** P1(4.3): 冲突合并子段 —— 同主题相似度超阈值时的处理策略 */
     @Data
     public static class Conflict {
-        /** concat=拼接保留新旧（原行为） | new-wins=新胜旧 | llm=LLM 合并/替换（失败回退 concat） */
-        private String strategy = "concat";
+        /**
+         * relation=先判关系再决定动作（默认）| concat=拼接保留新旧（原行为）
+         * | new-wins=新胜旧 | llm=LLM 合并/替换（失败回退 concat）
+         */
+        private String strategy = "relation";
     }
 }

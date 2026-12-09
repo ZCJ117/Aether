@@ -96,7 +96,8 @@ public class MemoryDecayJob {
             int batch = Math.min(config.getBatchSize(),
                     config.getMaxArchivePerRun() - totalArchived);
             int archived = decayStore.archiveStale(
-                    config.getHalfLifeDays(), config.getMinRetentionScore(), batch);
+                    config.getHalfLifeDays(), config.getMomentaryHalfLifeDays(),
+                    config.getMinRetentionScore(), batch);
             totalArchived += archived;
             if (archived < batch) {
                 break;

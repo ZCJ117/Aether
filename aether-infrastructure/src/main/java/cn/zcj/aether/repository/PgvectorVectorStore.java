@@ -94,15 +94,21 @@ public class PgvectorVectorStore implements VectorStore {
                 jdbc.update(conn -> {
                     PreparedStatement ps = conn.prepareStatement(
                         "INSERT INTO aether_memories (id, content, embedding, scope_path, scope_private, " +
-                        "   categories, importance, metadata, source, created_at, last_accessed_at, access_count, content_bigram) " +
-                        "VALUES (?, ?, ?::vector, ?, ?, ?::jsonb, ?, ?::jsonb, ?, ?, ?, ?, ?) " +
+                        "   categories, importance, metadata, source, created_at, last_accessed_at, access_count, " +
+                        "   content_bigram, kind, durability, superseded) " +
+                        "VALUES (?, ?, ?::vector, ?, ?, ?::jsonb, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?) " +
                         "ON CONFLICT (id) DO UPDATE SET " +
                         "   content = EXCLUDED.content, " +
-                        "   embedding = EXCLUDED.embedding, " +
+                        // 向量回填：写入方未提供向量时保留旧值（避免取代链/无 EmbeddingModel 场景把历史向量冲成 NULL）
+                        "   embedding = COALESCE(EXCLUDED.embedding, aether_memories.embedding), " +
                         "   importance = EXCLUDED.importance, " +
                         "   last_accessed_at = EXCLUDED.last_accessed_at, " +
                         "   access_count = aether_memories.access_count + 1, " +
                         "   content_bigram = EXCLUDED.content_bigram, " +
+                        "   kind = EXCLUDED.kind, " +
+                        "   durability = EXCLUDED.durability, " +
+                        // V2: 取代是单向的 —— 一旦标记即保持（OR），避免普通 upsert 把已失效记忆复活
+                        "   superseded = aether_memories.superseded OR EXCLUDED.superseded, " +
                         // P1(4.3): 复活 —— 归档记忆被再次写入时重新进入召回
                         "   archived = false");
                     ps.setString(1, id);
@@ -123,6 +129,12 @@ public class PgvectorVectorStore implements VectorStore {
                     ps.setInt(12, record.getAccessCount());
                     // P1(4.2): 中文词法召回支撑 —— content bigram（GIN tsvector 索引）
                     ps.setString(13, CjkBigram.bigram(record.getContent()));
+                    // V2: 生命周期语义列
+                    ps.setString(14, record.getKind() != null
+                        ? record.getKind().name().toLowerCase(Locale.ROOT) : "new");
+                    ps.setString(15, record.getDurability() != null
+                        ? record.getDurability().name().toLowerCase(Locale.ROOT) : "lasting");
+                    ps.setBoolean(16, record.isSuperseded());
                     return ps;
                 });
             } catch (Exception e) {
@@ -202,7 +214,7 @@ public class PgvectorVectorStore implements VectorStore {
             try {
                 return jdbc.query(
                     "SELECT id, content, scope_path, scope_private, categories, importance, source, " +
-                    "created_at, last_accessed_at, access_count " +
+                    "created_at, last_accessed_at, access_count, kind, durability, superseded " +
                     "FROM aether_memories WHERE embedding IS NULL LIMIT ?",
                     ps -> ps.setInt(1, limit), rs -> {
                         List<MemoryRecord> list = new ArrayList<>();
@@ -251,10 +263,12 @@ public class PgvectorVectorStore implements VectorStore {
             scopeFilter.append(")");
         }
         // P1(4.3): archived=false —— 遗忘曲线归档的记忆不再进入召回
+        // V2: superseded=false —— 被新记忆取代的矛盾记忆不再进入召回（保留行以便追溯）
         return "SELECT id, content, scope_path, scope_private, categories, importance, source, " +
-            "created_at, last_accessed_at, access_count, " +
+            "created_at, last_accessed_at, access_count, kind, durability, superseded, " +
             "1 - (embedding <=> ?::vector) AS similarity " +
-            "FROM aether_memories WHERE embedding IS NOT NULL AND archived = false" + scopeFilter +
+            "FROM aether_memories WHERE embedding IS NOT NULL AND archived = false" +
+            " AND superseded = false" + scopeFilter +
             " ORDER BY embedding <=> ?::vector LIMIT ?";
     }
 
@@ -270,8 +284,9 @@ public class PgvectorVectorStore implements VectorStore {
             scopeFilter.append(")");
         }
         String sql = "SELECT id, content, scope_path, scope_private, categories, importance, source, " +
-            "created_at, last_accessed_at, access_count, 0.5 AS similarity " +
-            "FROM aether_memories WHERE archived = false" + scopeFilter +
+            "created_at, last_accessed_at, access_count, kind, durability, superseded, " +
+            "0.5 AS similarity " +
+            "FROM aether_memories WHERE archived = false AND superseded = false" + scopeFilter +
             " ORDER BY last_accessed_at DESC LIMIT ?";
         return jdbc.query(sql, ps -> {
             int idx = 1;
@@ -312,6 +327,20 @@ public class PgvectorVectorStore implements VectorStore {
             log.info("记忆生命周期列（archived）已就绪");
         } catch (Exception e) {
             log.warn("记忆生命周期列创建失败: {}", e.getMessage());
+        }
+        // V2: 生命周期语义列自愈（kind/durability/superseded + 可召回索引），幂等可重复执行
+        try {
+            jdbc.execute("ALTER TABLE aether_memories ADD COLUMN IF NOT EXISTS kind " +
+                "VARCHAR(16) NOT NULL DEFAULT 'new'");
+            jdbc.execute("ALTER TABLE aether_memories ADD COLUMN IF NOT EXISTS durability " +
+                "VARCHAR(16) NOT NULL DEFAULT 'lasting'");
+            jdbc.execute("ALTER TABLE aether_memories ADD COLUMN IF NOT EXISTS superseded " +
+                "BOOLEAN NOT NULL DEFAULT false");
+            jdbc.execute("CREATE INDEX IF NOT EXISTS idx_memories_recallable " +
+                "ON aether_memories (archived, superseded, last_accessed_at DESC)");
+            log.info("记忆生命周期语义列（kind/durability/superseded）已就绪");
+        } catch (Exception e) {
+            log.warn("记忆生命周期语义列创建失败: {}", e.getMessage());
         }
     }
 
@@ -375,7 +404,34 @@ public class PgvectorVectorStore implements VectorStore {
             .lastAccessedAt(toInstant(rs.getTimestamp("last_accessed_at")))
             .accessCount(rs.getInt("access_count"))
             .isPrivate(rs.getBoolean("scope_private"))
+            .kind(parseKind(rs.getString("kind")))
+            .durability(parseDurability(rs.getString("durability")))
+            .superseded(rs.getBoolean("superseded"))
             .build();
+    }
+
+    /** DB 小写枚举 → MemoryRecord.Kind；缺失/非法回退 NEW */
+    private static MemoryRecord.Kind parseKind(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return MemoryRecord.Kind.NEW;
+        }
+        try {
+            return MemoryRecord.Kind.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return MemoryRecord.Kind.NEW;
+        }
+    }
+
+    /** DB 小写枚举 → MemoryRecord.Durability；缺失/非法回退 LASTING */
+    private static MemoryRecord.Durability parseDurability(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return MemoryRecord.Durability.LASTING;
+        }
+        try {
+            return MemoryRecord.Durability.valueOf(raw.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return MemoryRecord.Durability.LASTING;
+        }
     }
 
     private Instant toInstant(java.sql.Timestamp ts) {

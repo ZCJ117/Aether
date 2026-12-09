@@ -98,4 +98,46 @@ class DefaultMemoryFacadeMergeTest {
         assertEquals(mergedContent.length(), saved.getEmbedding()[0], 0.001f);
         assertNotEquals(store.lastQueryVector[0], saved.getEmbedding()[0]);
     }
+
+    @Test
+    void contradictedMarksOldSupersededAndInsertsNew() {
+        ChatModel chatModel = mock(ChatModel.class);
+        // 编码调用返回 ENCODE_JSON；冲突判定调用返回 contradicted
+        when(chatModel.call(any(Prompt.class))).thenAnswer(inv -> {
+            String prompt = ((Prompt) inv.getArgument(0)).getInstructions().get(0).getText();
+            if (prompt.contains("冲突判定助手")) {
+                return ChatResponse.builder().generations(List.of(new Generation(
+                    new AssistantMessage("{\"relation\":\"contradicted\",\"content\":\"\"}")))).build();
+            }
+            return ChatResponse.builder().generations(List.of(
+                new Generation(new AssistantMessage(ENCODE_JSON)))).build();
+        });
+
+        EncodingFlow encodingFlow = new EncodingFlow(chatModel);
+        MemoryRecord old = MemoryRecord.builder()
+            .id("old-1").content("用户的编辑器是 IntelliJ IDEA").importance(0.8f)
+            .scope(MemoryScope.global()).build();
+        CapturingVectorStore store = new CapturingVectorStore(MemorySearchResult.of(old, 0.9f));
+        DefaultMemoryFacade facade = new DefaultMemoryFacade(encodingFlow, new RecallFlow(), store);
+        ReflectionTestUtils.setField(facade, "conflictResolver",
+            new cn.zcj.aether.domain.agent.service.memory.lifecycle.MemoryConflictResolver(
+                chatModel, "relation"));
+        ReflectionTestUtils.setField(facade, "memoryProperties",
+            new cn.zcj.aether.domain.agent.service.memory.core.MemoryProperties());
+
+        MemoryRecord saved = facade.remember("用户的编辑器已换成 VSCode", MemoryScope.global(),
+            new MemoryFacade.StoreOptions(true, 0.85f)).join();
+
+        // 两次 upsert：先旧记录置 superseded，再新记录入库
+        assertEquals(2, store.upserted.size());
+        MemoryRecord superseded = store.upserted.get(0);
+        assertEquals("old-1", superseded.getId());
+        assertTrue(superseded.isSuperseded(), "矛盾时旧记忆必须标记 superseded（不物理删除）");
+
+        MemoryRecord fresh = store.upserted.get(1);
+        assertNotEquals("old-1", fresh.getId(), "新内容应另起一条记录");
+        assertEquals("用户的编辑器已换成 VSCode", fresh.getContent());
+        assertFalse(fresh.isSuperseded());
+        assertEquals(fresh.getId(), saved.getId());
+    }
 }

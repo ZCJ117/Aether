@@ -37,7 +37,8 @@ class MemoryLifecycleEvalTest {
         }
 
         @Override
-        public int archiveStale(double halfLifeDays, double minRetentionScore, int batchSize) {
+        public int archiveStale(double halfLifeDays, double momentaryHalfLifeDays,
+                                double minRetentionScore, int batchSize) {
             int archived = 0;
             var it = active.entrySet().iterator();
             while (it.hasNext() && archived < batchSize) {

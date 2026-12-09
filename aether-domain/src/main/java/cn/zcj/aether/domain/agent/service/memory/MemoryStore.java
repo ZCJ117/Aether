@@ -417,8 +417,13 @@ public class MemoryStore implements VectorStore {
 
                 Path memFile = dir.resolve(sanitizeFileName(id) + ".json");
 
+                // V2: 读旧文件一次 —— 写入方未提供向量时保留旧值（与 PgvectorVectorStore 的 COALESCE 语义一致），
+                // 取代标记也是单向的（已 superseded 则保持，避免普通 upsert 把它复活）
+                com.fasterxml.jackson.databind.JsonNode previous = readPreviousNode(memFile);
                 String embeddingStr = vector != null
-                        ? Base64.getEncoder().encodeToString(floatArrayToBytes(vector)) : "null";
+                        ? Base64.getEncoder().encodeToString(floatArrayToBytes(vector))
+                        : (previous != null && previous.has("embedding")
+                                ? previous.get("embedding").asText() : "null");
 
                 ObjectNode node = MAPPER.createObjectNode();
                 node.put("id", id);
@@ -430,6 +435,13 @@ public class MemoryStore implements VectorStore {
                 node.put("createdAt", record.getCreatedAt() != null
                         ? record.getCreatedAt().toString() : java.time.Instant.now().toString());
                 node.put("source", record.getSource() != null ? record.getSource() : "memory_store");
+                // V2: 生命周期语义（kind/durability/superseded）—— 取代链与文件后端召回过滤的依据
+                node.put("kind", record.getKind() != null
+                        ? record.getKind().name().toLowerCase(java.util.Locale.ROOT) : "new");
+                node.put("durability", record.getDurability() != null
+                        ? record.getDurability().name().toLowerCase(java.util.Locale.ROOT) : "lasting");
+                node.put("superseded", record.isSuperseded()
+                        || (previous != null && previous.has("superseded") && previous.get("superseded").asBoolean()));
                 Files.writeString(memFile, MAPPER.writeValueAsString(node));
             } catch (IOException e) {
                 log.warn("记忆 upsert 写入失败: id={}", id, e);
@@ -458,7 +470,8 @@ public class MemoryStore implements VectorStore {
                     try {
                         MemoryRecord record = parseMemoryRecord(file.toFile(),
                                 Files.readString(file), memoryDir);
-                        if (record != null && visibleForAny(record, scopes)) {
+                        if (record != null && !record.isSuperseded()
+                                && visibleForAny(record, scopes)) {
                             fallback.add(MemorySearchResult.of(record, recencyScore(file.toFile().lastModified())));
                         }
                     } catch (IOException ignored) {
@@ -474,6 +487,7 @@ public class MemoryStore implements VectorStore {
                     String content = Files.readString(file);
                     MemoryRecord record = parseMemoryRecord(file.toFile(), content, memoryDir);
                     if (record == null) continue;
+                    if (record.isSuperseded()) continue;
                     if (!visibleForAny(record, scopes)) continue;
 
                     float[] stored = parseStoredEmbedding(content);
@@ -584,10 +598,51 @@ public class MemoryStore implements VectorStore {
                     .accessCount(1)
                     .isPrivate(scopePrivate)
                     .source(node.has("source") ? node.get("source").asText() : "memory_store")
+                    .kind(parseKind(node.has("kind") ? node.get("kind").asText() : null))
+                    .durability(parseDurability(
+                            node.has("durability") ? node.get("durability").asText() : null))
+                    .superseded(node.has("superseded") && node.get("superseded").asBoolean())
                     .build();
         } catch (Exception e) {
             log.debug("解析记忆记录失败: {}", file.getName());
             return null;
+        }
+    }
+
+    /** V2: 读旧记忆文件；不存在或损坏（手工编辑/半写）时返回 null，不阻断本次写入 */
+    private static com.fasterxml.jackson.databind.JsonNode readPreviousNode(Path memFile) {
+        if (!Files.exists(memFile)) {
+            return null;
+        }
+        try {
+            return MAPPER.readTree(Files.readString(memFile));
+        } catch (Exception e) {
+            log.warn("旧记忆文件损坏，按无旧值处理: {}", memFile.getFileName());
+            return null;
+        }
+    }
+
+    /** V2: JSON 小写枚举 → Kind；缺失/非法回退 NEW */
+    private static MemoryRecord.Kind parseKind(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return MemoryRecord.Kind.NEW;
+        }
+        try {
+            return MemoryRecord.Kind.valueOf(raw.trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return MemoryRecord.Kind.NEW;
+        }
+    }
+
+    /** V2: JSON 小写枚举 → Durability；缺失/非法回退 LASTING */
+    private static MemoryRecord.Durability parseDurability(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return MemoryRecord.Durability.LASTING;
+        }
+        try {
+            return MemoryRecord.Durability.valueOf(raw.trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return MemoryRecord.Durability.LASTING;
         }
     }
 

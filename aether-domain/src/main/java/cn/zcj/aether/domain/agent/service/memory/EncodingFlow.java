@@ -31,11 +31,19 @@ public class EncodingFlow {
         需要推断的字段：
         1. categories: 分类标签列表（如 ["技术", "Java", "架构"]），2-5 个为宜
         2. importance: 重要性分数，0.0～1.0（1.0 = 极其重要，0.0 = 琐碎）
-        3. shouldConsolidate: 是否需要与已有记忆合并（true/false）
-        4. consolidationHint: 若应合并，简要描述应合并到哪种已有记忆（用于检索匹配）
+        3. kind: 这条内容的性质，四选一
+           - new: 全新信息
+           - restates: 与已有信息重复
+           - changes: 修改/更新已有信息
+           - chatter: 闲聊、寒暄、无信息量的对话
+        4. durability: 时效性，二选一
+           - lasting: 跨会话长期有效（偏好、事实、约定）
+           - momentary: 仅当前对话有效（临时状态、一次性上下文）
+        5. shouldConsolidate: 是否需要与已有记忆合并（true/false）
+        6. consolidationHint: 若应合并，简要描述应合并到哪种已有记忆（用于检索匹配）
 
         请严格返回如下 JSON 格式，不要包含 markdown 代码块标记：
-        {"categories":["标签1","标签2"],"importance":0.75,"shouldConsolidate":false,"consolidationHint":""}
+        {"categories":["标签1","标签2"],"importance":0.75,"kind":"new","durability":"lasting","shouldConsolidate":false,"consolidationHint":""}
 
         记忆内容：
         %s
@@ -99,32 +107,72 @@ public class EncodingFlow {
                 : 0.5f;
             boolean shouldConsolidate = node.has("shouldConsolidate") && node.get("shouldConsolidate").asBoolean();
             String hint = node.has("consolidationHint") ? node.get("consolidationHint").asText() : "";
-            return new EncodeResult(categories, importance, shouldConsolidate, hint, false, false, 0);
+            MemoryRecord.Kind kind = parseKind(node.has("kind") ? node.get("kind").asText("") : "");
+            MemoryRecord.Durability durability = parseDurability(
+                    node.has("durability") ? node.get("durability").asText("") : "");
+            return new EncodeResult(categories, importance, kind, durability,
+                    shouldConsolidate, hint, false, false, 0);
         } catch (Exception e) {
             log.warn("解析 LLM 记忆编码结果失败: text=[{}], error={}", text, e.getMessage());
             return EncodeResult.defaults();
         }
     }
 
-    /** 编码结果 — C2: 新增 LLM 调用统计字段 */
+    /** 编码结果 — C2: 新增 LLM 调用统计字段；V2: 新增 kind/durability */
     public record EncodeResult(
         List<String> categories,
         float importance,
+        MemoryRecord.Kind kind,
+        MemoryRecord.Durability durability,
         boolean shouldConsolidate,
         String consolidationHint,
         boolean llmCalled,
         boolean llmSuccess,
         long llmDurationMs
     ) {
+        /** V2 前调用点兼容：未提供 kind/durability 时按"无该维语义"处理。 */
+        public EncodeResult(List<String> categories, float importance,
+                            boolean shouldConsolidate, String consolidationHint,
+                            boolean llmCalled, boolean llmSuccess, long llmDurationMs) {
+            this(categories, importance, MemoryRecord.Kind.UNKNOWN, MemoryRecord.Durability.LASTING,
+                    shouldConsolidate, consolidationHint, llmCalled, llmSuccess, llmDurationMs);
+        }
+
         public static EncodeResult defaults() {
-            return new EncodeResult(Collections.emptyList(), 0.5f, false, "", false, false, 0);
+            return new EncodeResult(Collections.emptyList(), 0.5f,
+                    MemoryRecord.Kind.UNKNOWN, MemoryRecord.Durability.LASTING,
+                    false, "", false, false, 0);
         }
 
         /** 附加 LLM 调用统计 */
         public EncodeResult withLlmCallStats(boolean success, long durationMs) {
             return new EncodeResult(
-                this.categories, this.importance, this.shouldConsolidate,
-                this.consolidationHint, true, success, durationMs);
+                this.categories, this.importance, this.kind, this.durability,
+                this.shouldConsolidate, this.consolidationHint, true, success, durationMs);
+        }
+    }
+
+    /** kind 解析：缺失或非法 → UNKNOWN。 */
+    private static MemoryRecord.Kind parseKind(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return MemoryRecord.Kind.UNKNOWN;
+        }
+        try {
+            return MemoryRecord.Kind.valueOf(raw.trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return MemoryRecord.Kind.UNKNOWN;
+        }
+    }
+
+    /** durability 解析：缺失或非法 → LASTING（保守：不因解析失败加速遗忘）。 */
+    private static MemoryRecord.Durability parseDurability(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return MemoryRecord.Durability.LASTING;
+        }
+        try {
+            return MemoryRecord.Durability.valueOf(raw.trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return MemoryRecord.Durability.LASTING;
         }
     }
 }

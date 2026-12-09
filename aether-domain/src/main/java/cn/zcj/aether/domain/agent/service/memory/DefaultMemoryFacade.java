@@ -110,9 +110,16 @@ public class DefaultMemoryFacade implements MemoryFacade {
                         ? memoryProperties.getWriteGate()
                         : new MemoryProperties.WriteGate();
                 if (!MemoryWriteGate
-                        .shouldAccept(encoded, gate.getMinImportance(), gate.isEnabled())) {
+                        .shouldAccept(encoded, gate.getMinImportance(), gate.isEnabled(),
+                                gate.isRejectChatter())) {
                     incrementCounter("aether.memory.write.rejected.total");
-                    log.debug("写入门槛拒绝低价值记忆: importance={} < {}", encoded.importance(), gate.getMinImportance());
+                    if (gate.isRejectChatter() && encoded.kind() == MemoryRecord.Kind.CHATTER) {
+                        log.debug("写入门槛拒绝闲聊记忆: kind={}, importance={}",
+                                encoded.kind(), encoded.importance());
+                    } else {
+                        log.debug("写入门槛拒绝低价值记忆: importance={} < {}",
+                                encoded.importance(), gate.getMinImportance());
+                    }
                     return MemoryRecord.builder()
                         .id(UUID.randomUUID().toString())
                         .content(content)
@@ -139,15 +146,55 @@ public class DefaultMemoryFacade implements MemoryFacade {
                         if (sim.getScore() >= options.consolidationThreshold()) {
                             log.debug("记忆合并: 相似度={}, targetId={}, strategy={}",
                                     sim.getScore(), sim.getRecord().getId(),
-                                    conflictResolver != null ? memoryProperties.getConflict().getStrategy() : "concat");
+                                    memoryProperties != null
+                                            ? memoryProperties.getConflict().getStrategy()
+                                            : "concat");
                             incrementCounter("aether.memory.conflict.resolved.total");
-                            // P1(4.3): 冲突合并策略化（concat / new-wins / llm），未装配时回退原拼接
+                            // P1(4.3): 冲突合并策略化（concat / new-wins / llm / relation），未装配时回退原拼接
                             var outcome = conflictResolver != null
                                     ? conflictResolver.resolve(sim.getRecord(), content, encoded.importance())
                                     : new MemoryConflictResolver.Outcome(
                                             "concat",
                                             sim.getRecord().getContent() + "\n\n" + content,
                                             (sim.getRecord().getImportance() + encoded.importance()) / 2);
+
+                            // V2: relation=duplicate → 已有记忆已覆盖，不写入
+                            if (outcome.action() == MemoryConflictResolver.Action.KEEP) {
+                                incrementCounter("aether.memory.conflict.kept.total");
+                                log.debug("冲突判定为重复，跳过写入: targetId={}", sim.getRecord().getId());
+                                return sim.getRecord();
+                            }
+                            // V2: relation=contradicted → 旧记录失效（superseded=true），新内容另起一条
+                            if (outcome.action() == MemoryConflictResolver.Action.SUPERSEDE) {
+                                incrementCounter("aether.memory.conflict.superseded.total");
+                                // 内容不变 → 不重嵌：两个后端 upsert 都会保留旧向量（PG COALESCE / 文件读旧值）
+                                MemoryRecord stale = MemoryRecord.builder()
+                                    .id(sim.getRecord().getId())
+                                    .content(sim.getRecord().getContent())
+                                    .embedding(sim.getRecord().getEmbedding())
+                                    .scope(sim.getRecord().getScope())
+                                    .categories(sim.getRecord().getCategories())
+                                    .importance(sim.getRecord().getImportance())
+                                    .createdAt(sim.getRecord().getCreatedAt())
+                                    .lastAccessedAt(sim.getRecord().getLastAccessedAt())
+                                    .accessCount(sim.getRecord().getAccessCount())
+                                    .isPrivate(sim.getRecord().isPrivate())
+                                    .source(sim.getRecord().getSource())
+                                    .kind(sim.getRecord().getKind())
+                                    .durability(sim.getRecord().getDurability())
+                                    .archived(sim.getRecord().isArchived())
+                                    .superseded(true)
+                                    .build();
+                                vectorStore.upsert(stale.getId(), stale.getEmbedding(), stale).join();
+                                log.debug("冲突判定为矛盾，旧记忆已失效: targetId={}", stale.getId());
+                                break; // 跳出合并循环，走下方新建路径
+                            }
+                            // V2: relation=unrelated → 不合并，走新建
+                            if (outcome.action() == MemoryConflictResolver.Action.INSERT_NEW) {
+                                log.debug("冲突判定为无关，跳过合并: targetId={}", sim.getRecord().getId());
+                                break;
+                            }
+
                             String mergedContent = outcome.content();
                             float[] mergedVector = embedOrNull(mergedContent);
                             MemoryRecord merged = MemoryRecord.builder()
@@ -162,6 +209,8 @@ public class DefaultMemoryFacade implements MemoryFacade {
                                 .accessCount(sim.getRecord().getAccessCount())
                                 .isPrivate(sim.getRecord().isPrivate())
                                 .source(sim.getRecord().getSource())
+                                .kind(encoded.kind())
+                                .durability(encoded.durability())
                                 .archived(false)
                                 .build();
                             vectorStore.upsert(merged.getId(), mergedVector, merged).join();
@@ -184,6 +233,8 @@ public class DefaultMemoryFacade implements MemoryFacade {
                     .accessCount(1)
                     .isPrivate(scope.isPrivate())
                     .source("agent_extracted")
+                    .kind(encoded.kind())
+                    .durability(encoded.durability())
                     .build();
 
                 vectorStore.upsert(id, vector, record).join();

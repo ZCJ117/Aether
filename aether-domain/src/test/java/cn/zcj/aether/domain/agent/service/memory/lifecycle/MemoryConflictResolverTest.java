@@ -82,6 +82,67 @@ class MemoryConflictResolverTest {
         assertEquals("concat-fallback", outcome.strategy());
     }
 
+    // ===== V2: relation 策略（默认）—— 四种关系映射到四种动作 =====
+
+    @Test
+    void relationDuplicateKeepsExisting() {
+        var outcome = relationOutcome("duplicate");
+        assertEquals(MemoryConflictResolver.Action.KEEP, outcome.action());
+        assertEquals("用户的编辑器是 IntelliJ IDEA", outcome.content());
+        assertEquals(0.8f, outcome.importance(), 1e-6);
+    }
+
+    @Test
+    void relationContradictedSupersedesOld() {
+        var outcome = relationOutcome("contradicted");
+        assertEquals(MemoryConflictResolver.Action.SUPERSEDE, outcome.action());
+        assertEquals("用户的编辑器已换成 VSCode", outcome.content());
+        assertEquals(0.9f, outcome.importance(), 1e-6);
+    }
+
+    @Test
+    void relationUnrelatedInsertsNew() {
+        var outcome = relationOutcome("unrelated");
+        assertEquals(MemoryConflictResolver.Action.INSERT_NEW, outcome.action());
+        assertEquals("用户的编辑器已换成 VSCode", outcome.content());
+    }
+
+    @Test
+    void relationChangesMergesWithLlmContent() {
+        var outcome = relationOutcome("changes");
+        assertEquals(MemoryConflictResolver.Action.MERGE, outcome.action());
+        assertEquals("用户的编辑器是 VSCode（原 IDEA）", outcome.content());
+        assertEquals(0.9f, outcome.importance(), 1e-6, "融合后取两者较高重要性");
+    }
+
+    @Test
+    void relationUnknownValueFallsBackToConcatInsteadOfGuessing() {
+        // 幻觉标签/缺字段：既不能当 changes 融合（会覆盖旧事实），也不能当 contradicted
+        var outcome = relationOutcome("superseded-by-time");
+        assertEquals("concat-fallback", outcome.strategy());
+        assertEquals(MemoryConflictResolver.Action.MERGE, outcome.action());
+        assertTrue(outcome.content().contains("IntelliJ IDEA"), "回退 concat 应保留旧内容");
+        assertTrue(outcome.content().contains("VSCode"));
+    }
+
+    @Test
+    void relationStrategyWithoutModelFallsBackToConcat() {
+        MemoryConflictResolver resolver = new MemoryConflictResolver(null, "relation");
+        var outcome = resolver.resolve(existing(), "用户主要用 VSCode", 0.9f);
+        assertEquals("concat-fallback", outcome.strategy());
+        assertEquals(MemoryConflictResolver.Action.MERGE, outcome.action());
+        assertTrue(outcome.content().contains("IntelliJ IDEA"));
+    }
+
+    private static MemoryConflictResolver.Outcome relationOutcome(String relation) {
+        ChatModel chatModel = mock(ChatModel.class);
+        when(chatModel.call(any(org.springframework.ai.chat.prompt.Prompt.class)))
+                .thenReturn(chatResponse("{\"relation\":\"" + relation
+                        + "\",\"content\":\"用户的编辑器是 VSCode（原 IDEA）\"}"));
+        return new MemoryConflictResolver(chatModel, "relation")
+                .resolve(existing(), "用户的编辑器已换成 VSCode", 0.9f);
+    }
+
     private static ChatResponse chatResponse(String text) {
         return new ChatResponse(java.util.List.of(new Generation(new AssistantMessage(text))));
     }

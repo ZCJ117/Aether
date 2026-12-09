@@ -51,4 +51,22 @@ public class MemoryRecord {
     /** P1(4.3): 生命周期状态 —— true=已被遗忘曲线归档（软删；检索默认过滤，再次写入可复活） */
     @Builder.Default
     boolean archived = false;
+
+    /** V2: 写入语义 —— 新信息 / 重复 / 修改 / 闲聊（LLM 编码推断，缺失为 UNKNOWN） */
+    @Builder.Default
+    Kind kind = Kind.NEW;
+
+    /** V2: 时效性 —— 长期有效 / 仅本次对话有效（决定衰减半衰期） */
+    @Builder.Default
+    Durability durability = Durability.LASTING;
+
+    /** V2: 已被新记忆取代（冲突判定的 contradicted）；检索默认过滤，不物理删除 */
+    @Builder.Default
+    boolean superseded = false;
+
+    /** V2: 写入语义分类。UNKNOWN 表示未经过 LLM 编码或解析失败。 */
+    public enum Kind { NEW, RESTATES, CHANGES, CHATTER, UNKNOWN }
+
+    /** V2: 时效性分类。 */
+    public enum Durability { LASTING, MOMENTARY }
 }

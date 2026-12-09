@@ -56,6 +56,65 @@ class MemoryStoreSearchTest {
     }
 
     @Test
+    void searchSkipsSupersededRecords() {
+        store.upsert("old", new float[]{1f, 0f, 0f}, MemoryRecord.builder()
+            .id("old").content("用户的编辑器是 IntelliJ IDEA").scope(MemoryScope.global())
+            .importance(0.8f).source("test").superseded(true).build()).join();
+        store.upsert("new", new float[]{1f, 0f, 0f}, MemoryRecord.builder()
+            .id("new").content("用户的编辑器已换成 VSCode").scope(MemoryScope.global())
+            .importance(0.8f).source("test").build()).join();
+
+        List<MemorySearchResult> results = store.search(
+            new float[]{1f, 0f, 0f}, 10, List.of(MemoryScope.global())).join();
+
+        assertEquals(1, results.size(), "被取代记忆不应出现在文件后端召回中");
+        assertEquals("new", results.get(0).getRecord().getId());
+    }
+
+    @Test
+    void supersededAndLifecycleFieldsRoundTrip() {
+        store.upsert("rt", new float[]{1f, 0f, 0f}, MemoryRecord.builder()
+            .id("rt").content("临时状态").scope(MemoryScope.global()).importance(0.7f)
+            .source("test").kind(MemoryRecord.Kind.CHANGES)
+            .durability(MemoryRecord.Durability.MOMENTARY).superseded(true).build()).join();
+
+        // 用无效查询向量走时间排序回退分支也能拿到记录 —— 但 superseded 会被过滤，
+        // 因此这里直接读文件验证落盘字段
+        try {
+            Path file = Files.walk(tempDir).filter(p -> p.toString().endsWith("rt.json"))
+                .findFirst().orElseThrow();
+            String json = Files.readString(file);
+            assertTrue(json.contains("\"kind\":\"changes\""));
+            assertTrue(json.contains("\"durability\":\"momentary\""));
+            assertTrue(json.contains("\"superseded\":true"));
+        } catch (Exception e) {
+            fail("读取记忆文件失败: " + e.getMessage());
+        }
+    }
+
+    @Test
+    void plainUpsertDoesNotReviveSupersededOrDropEmbedding() {
+        store.upsert("m", new float[]{1f, 0f, 0f}, MemoryRecord.builder()
+            .id("m").content("旧事实").scope(MemoryScope.global()).importance(0.5f)
+            .source("test").superseded(true).build()).join();
+
+        // 普通 upsert：不带向量、superseded=false —— 两者都必须保持旧值
+        store.upsert("m", null, MemoryRecord.builder()
+            .id("m").content("旧事实").scope(MemoryScope.global()).importance(0.5f)
+            .source("test").build()).join();
+
+        try {
+            Path file = Files.walk(tempDir).filter(p -> p.toString().endsWith("m.json"))
+                .findFirst().orElseThrow();
+            String json = Files.readString(file);
+            assertTrue(json.contains("\"superseded\":true"), "取代标记单向：普通 upsert 不得复活已失效记忆");
+            assertFalse(json.contains("\"embedding\":\"null\""), "未提供向量时应保留旧向量");
+        } catch (Exception e) {
+            fail("读取记忆文件失败: " + e.getMessage());
+        }
+    }
+
+    @Test
     void backfillFindsAndUpdatesMissingEmbeddings() {
         store.upsert("missing", null, record("missing", "无向量")).join();
         store.upsert("present", new float[]{1f, 0f, 0f}, record("present", "有向量")).join();

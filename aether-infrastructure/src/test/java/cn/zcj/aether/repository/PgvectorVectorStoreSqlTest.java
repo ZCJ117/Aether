@@ -15,6 +15,8 @@ class PgvectorVectorStoreSqlTest {
         assertTrue(sql.contains("<=> ?::vector"));
         assertTrue(sql.contains("embedding IS NOT NULL"));
         assertTrue(sql.contains("archived = false"), "P1(4.3): 归档记忆必须过滤出召回");
+        assertTrue(sql.contains("superseded = false"), "V2: 被取代记忆必须过滤出召回");
+        assertTrue(sql.contains("kind, durability, superseded"), "V2: 生命周期列需随记录读回");
         assertTrue(sql.contains("ORDER BY embedding <=> ?::vector"));
         assertTrue(sql.contains("LIMIT ?"));
         assertTrue(sql.contains("AS similarity"));

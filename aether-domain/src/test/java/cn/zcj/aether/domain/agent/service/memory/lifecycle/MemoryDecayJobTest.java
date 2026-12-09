@@ -25,7 +25,8 @@ class MemoryDecayJobTest {
         }
 
         @Override
-        public int archiveStale(double halfLifeDays, double minRetentionScore, int batchSize) {
+        public int archiveStale(double halfLifeDays, double momentaryHalfLifeDays,
+                                double minRetentionScore, int batchSize) {
             int archived = 0;
             var it = active.entrySet().iterator();
             while (it.hasNext() && archived < batchSize) {
@@ -100,7 +101,7 @@ class MemoryDecayJobTest {
     @Test
     void runOnceSafelySwallowsStoreFailure() {
         MemoryDecayStore failing = new MemoryDecayStore() {
-            @Override public int archiveStale(double h, double m, int b) {
+            @Override public int archiveStale(double h, double mh, double m, int b) {
                 throw new IllegalStateException("pg down");
             }
             @Override public long countActive() { return 0; }

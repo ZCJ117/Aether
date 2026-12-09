@@ -121,7 +121,7 @@ public class PgHybridSearchRepository implements HybridSearchPort {
                            created_at, last_accessed_at, access_count,
                            ROW_NUMBER() OVER (ORDER BY embedding <=> ?::vector) AS rank
                     FROM aether_memories
-                    WHERE embedding IS NOT NULL AND archived = false""");
+                    WHERE embedding IS NOT NULL AND archived = false AND superseded = false""");
         sql.append(scopeFilter);
         sql.append("\n                    ORDER BY embedding <=> ?::vector LIMIT ?\n                )");
 
@@ -133,6 +133,7 @@ public class PgHybridSearchRepository implements HybridSearchPort {
                                    plainto_tsquery('simple', ?)) DESC) AS rank
                         FROM aether_memories
                         WHERE content_bigram IS NOT NULL AND archived = false
+                          AND superseded = false
                           AND to_tsvector('simple', content_bigram) @@ plainto_tsquery('simple', ?)""");
             sql.append(scopeFilter);
             sql.append("""

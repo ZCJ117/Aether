@@ -11,12 +11,15 @@ public interface MemoryDecayStore {
     /**
      * 将保留分低于阈值的记忆软删（archived=true）。
      *
-     * <p>保留分 = 0.5×新近度（半衰线性，参数 halfLifeDays）+ 0.3×频次（access_count/10 封顶）
-     * + 0.2×importance，全部在 SQL 内计算，单批最多 batchSize 条。</p>
+     * <p>保留分 = 0.5×新近度 + 0.3×频次（access_count/10 封顶）+ 0.2×importance，
+     * 全部在 SQL 内计算，单批最多 batchSize 条。V2: 新近度改为指数
+     * {@code 0.5^(Δt/halfLifeDays)}，并按 durability 分半衰期
+     * （momentary 用 momentaryHalfLifeDays，衰减更快）。</p>
      *
      * @return 本批实际归档条数
      */
-    int archiveStale(double halfLifeDays, double minRetentionScore, int batchSize);
+    int archiveStale(double halfLifeDays, double momentaryHalfLifeDays,
+                     double minRetentionScore, int batchSize);
 
     /** 活跃（未归档）记忆数 */
     long countActive();

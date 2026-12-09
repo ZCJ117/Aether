@@ -11,8 +11,9 @@ import javax.sql.DataSource;
 /**
  * P1(4.3): 记忆衰减 PG 实现 —— 保留分 SQL 内计算 + 批量软删归档。
  *
- * <p>保留分 = 0.5×新近度（半衰线性）+ 0.3×频次（access_count/10 封顶）+ 0.2×importance；
- * 新近度 = max(0, 1 - 距 last_accessed_at 秒数 / (halfLifeDays×86400))。
+ * <p>保留分 = 0.5×新近度 + 0.3×频次（access_count/10 封顶）+ 0.2×importance；
+ * V2 新近度改为指数 {@code 0.5^(距 last_accessed_at 天数 / 半衰期)}，
+ * 并按 {@code durability} 分半衰期：momentary（仅本次对话有效）用更短半衰期。
  * 归档（archived=true）而非物理删除：召回不可见，但可通过再次 upsert 复活。</p>
  */
 @Slf4j
@@ -23,11 +24,13 @@ public class PgMemoryDecayStore implements MemoryDecayStore {
     private static final String ARCHIVE_SQL = """
         WITH candidates AS (
             SELECT id,
-                   0.5 * GREATEST(0, 1 - EXTRACT(EPOCH FROM (NOW() - last_accessed_at)) / (? * 86400.0))
+                   0.5 * POWER(0.5,
+                           EXTRACT(EPOCH FROM (NOW() - last_accessed_at))
+                           / (CASE WHEN durability = 'momentary' THEN ? ELSE ? END * 86400.0))
                  + 0.3 * LEAST(1.0, access_count / 10.0)
                  + 0.2 * importance AS retention
             FROM aether_memories
-            WHERE archived = false
+            WHERE archived = false AND superseded = false
             ORDER BY last_accessed_at ASC
             LIMIT ?
         )
@@ -45,20 +48,24 @@ public class PgMemoryDecayStore implements MemoryDecayStore {
     }
 
     @Override
-    public int archiveStale(double halfLifeDays, double minRetentionScore, int batchSize) {
+    public int archiveStale(double halfLifeDays, double momentaryHalfLifeDays,
+                            double minRetentionScore, int batchSize) {
         return jdbc.update(con -> {
             var ps = con.prepareStatement(ARCHIVE_SQL);
-            ps.setDouble(1, halfLifeDays);
-            ps.setInt(2, batchSize);
-            ps.setDouble(3, minRetentionScore);
+            ps.setDouble(1, momentaryHalfLifeDays);
+            ps.setDouble(2, halfLifeDays);
+            ps.setInt(3, batchSize);
+            ps.setDouble(4, minRetentionScore);
             return ps;
         });
     }
 
     @Override
     public long countActive() {
+        // V2: 被取代的记忆既不召回也不参与衰减，不算活跃
         Long n = jdbc.queryForObject(
-            "SELECT COUNT(*) FROM aether_memories WHERE archived = false", Long.class);
+            "SELECT COUNT(*) FROM aether_memories WHERE archived = false AND superseded = false",
+            Long.class);
         return n == null ? 0 : n;
     }
 

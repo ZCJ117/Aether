@@ -50,7 +50,7 @@ class PgMemoryLifecycleIT extends AbstractPgIT {
         assertEquals(2, before.size());
 
         // ② 衰减：阈值 0.5 → 旧记忆（retention≈0.1）归档，新记忆（0.7）保留
-        int archived = decay.archiveStale(30.0, 0.5, 100);
+        int archived = decay.archiveStale(30.0, 7.0, 0.5, 100);
         assertTrue(archived >= 1);
 
         // ③ 归档记忆从召回中消失
@@ -70,6 +70,67 @@ class PgMemoryLifecycleIT extends AbstractPgIT {
 
         var revived = store.search(new float[1024], 10, List.of(ms)).join();
         assertEquals(2, revived.size(), "复活后的记忆应重新可见");
+    }
+
+    @Test
+    void momentaryArchivesFasterThanLasting() {
+        PgvectorVectorStore store = newStore();
+        PgMemoryDecayStore decay = newDecayStore();
+        String scope = "it/durability-" + System.nanoTime();
+        MemoryScope ms = new MemoryScope(scope, false);
+
+        // 两条记忆除 durability 外条件完全相同：30 天前访问、零访问次数、importance 0.6
+        jdbc().update(
+            "INSERT INTO aether_memories (id, content, scope_path, importance, durability, " +
+            "created_at, last_accessed_at, access_count) " +
+            "VALUES ('dur-lasting', '长期偏好', ?, 0.6, 'lasting', " +
+            "NOW() - INTERVAL '30 days', NOW() - INTERVAL '30 days', 0)",
+            scope);
+        jdbc().update(
+            "INSERT INTO aether_memories (id, content, scope_path, importance, durability, " +
+            "created_at, last_accessed_at, access_count) " +
+            "VALUES ('dur-momentary', '临时状态', ?, 0.6, 'momentary', " +
+            "NOW() - INTERVAL '30 days', NOW() - INTERVAL '30 days', 0)",
+            scope);
+
+        // 半衰期 lasting=30d / momentary=7d，阈值 0.35：
+        // lasting 新近度≈0.5 → retention≈0.5*0.5+0.12=0.37（保留）；
+        // momentary 新近度≈0.5^(30/7)≈0.05 → retention≈0.025+0.12=0.145（归档）
+        int archived = decay.archiveStale(30.0, 7.0, 0.35, 100);
+        assertTrue(archived >= 1);
+        assertEquals(false, jdbc().queryForObject(
+            "SELECT archived FROM aether_memories WHERE id='dur-lasting'", Boolean.class),
+            "lasting 记忆半衰期长，30 天不应归档");
+        assertEquals(true, jdbc().queryForObject(
+            "SELECT archived FROM aether_memories WHERE id='dur-momentary'", Boolean.class),
+            "momentary 记忆半衰期短，30 天应归档");
+
+        var recalled = store.search(new float[1024], 10, List.of(ms)).join();
+        assertEquals(1, recalled.size());
+        assertEquals("dur-lasting", recalled.get(0).getRecord().getId());
+    }
+
+    @Test
+    void supersededNotRecalled() {
+        PgvectorVectorStore store = newStore();
+        String scope = "it/superseded-" + System.nanoTime();
+        MemoryScope ms = new MemoryScope(scope, false);
+
+        store.upsert("sup-old", new float[1024], cn.zcj.aether.domain.agent.service.memory.MemoryRecord.builder()
+            .id("sup-old").content("用户的编辑器是 IntelliJ IDEA").scope(ms).importance(0.8f)
+            .createdAt(java.time.Instant.now()).lastAccessedAt(java.time.Instant.now())
+            .accessCount(1).superseded(true).build()).join();
+        store.upsert("sup-new", new float[1024], cn.zcj.aether.domain.agent.service.memory.MemoryRecord.builder()
+            .id("sup-new").content("用户的编辑器已换成 VSCode").scope(ms).importance(0.8f)
+            .createdAt(java.time.Instant.now()).lastAccessedAt(java.time.Instant.now())
+            .accessCount(1).build()).join();
+
+        var recalled = store.search(new float[1024], 10, List.of(ms)).join();
+        assertEquals(1, recalled.size(), "被取代记忆不应被召回");
+        assertEquals("sup-new", recalled.get(0).getRecord().getId());
+        assertEquals(1, jdbc().queryForObject(
+            "SELECT COUNT(*) FROM aether_memories WHERE id='sup-old'", Integer.class),
+            "被取代记忆行必须保留（软标记，可追溯）");
     }
 
     @Test

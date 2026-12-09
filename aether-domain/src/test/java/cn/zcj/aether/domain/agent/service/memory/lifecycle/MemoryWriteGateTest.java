@@ -40,4 +40,30 @@ class MemoryWriteGateTest {
         assertTrue(MemoryWriteGate.shouldAccept(defaults(), 0.6f, true));
         assertTrue(MemoryWriteGate.shouldAccept(llmScored(0.1f), 0.6f, false), "门槛关闭全放行");
     }
+
+    // ===== V2: chatter 拒绝（不看分数） =====
+
+    private static EncodingFlow.EncodeResult chatter(float importance) {
+        return new EncodingFlow.EncodeResult(List.of("chat"), importance,
+                cn.zcj.aether.domain.agent.service.memory.MemoryRecord.Kind.CHATTER,
+                cn.zcj.aether.domain.agent.service.memory.MemoryRecord.Durability.MOMENTARY,
+                false, "", true, true, 100);
+    }
+
+    @Test
+    void rejectsChatterEvenWithHighImportance() {
+        assertFalse(MemoryWriteGate.shouldAccept(chatter(0.95f), 0.6f, true, true),
+                "chatter 直接拒绝，即使 LLM 给了高分");
+        assertTrue(MemoryWriteGate.shouldAccept(chatter(0.95f), 0.6f, true, false),
+                "rejectChatter=false 时按分数判定，高分 chatter 放行");
+    }
+
+    @Test
+    void nonChatterStillJudgedByScore() {
+        var fact = new EncodingFlow.EncodeResult(List.of("fact"), 0.9f,
+                cn.zcj.aether.domain.agent.service.memory.MemoryRecord.Kind.NEW,
+                cn.zcj.aether.domain.agent.service.memory.MemoryRecord.Durability.LASTING,
+                false, "", true, true, 100);
+        assertTrue(MemoryWriteGate.shouldAccept(fact, 0.6f, true, true));
+    }
 }

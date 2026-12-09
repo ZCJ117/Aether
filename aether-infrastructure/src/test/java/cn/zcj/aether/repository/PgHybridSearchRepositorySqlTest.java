@@ -21,6 +21,8 @@ class PgHybridSearchRepositorySqlTest {
         assertTrue(sql.contains("to_tsvector('simple', content_bigram)"));
         assertTrue(sql.contains("plainto_tsquery('simple', ?)"));
         assertTrue(sql.contains("archived = false"), "归档记忆过滤");
+        assertEquals(2, sql.split("superseded = false", -1).length - 1,
+                "V2: semantic 与 lexical 两个 CTE 都必须过滤被取代记忆");
         assertTrue(sql.contains("ORDER BY rrf_score DESC LIMIT ?"));
     }
 
