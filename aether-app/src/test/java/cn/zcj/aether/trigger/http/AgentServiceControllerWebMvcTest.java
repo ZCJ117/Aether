@@ -1,5 +1,6 @@
 package cn.zcj.aether.trigger.http;
 
+import cn.zcj.aether.domain.agent.service.chat.ChatMessageResult;
 import cn.zcj.aether.domain.agent.service.chat.ChatService;
 import cn.zcj.aether.domain.agent.service.chat.DashboardService;
 import cn.zcj.aether.domain.agent.service.model.ModelCatalogService;
@@ -21,7 +22,10 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import java.util.List;
+
 import static org.hamcrest.Matchers.containsString;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.verify;
@@ -95,6 +99,27 @@ class AgentServiceControllerWebMvcTest {
 
         verify(chatServiceImpl).createSession("1", "u1");
         verify(chatServiceImpl).handleMessageStream("1", "u1", "s-auto", "hi", null);
+    }
+
+    @Test
+    void chatExposesToolCallStatusInSyncResponse() throws Exception {
+        when(chatServiceImpl.handleMessageWithResult(anyString(), anyString(), anyString(), anyString(), any()))
+                .thenReturn(new ChatMessageResult(
+                        List.of("搜索配额已用尽，未能联网核实。"),
+                        List.of(new ChatMessageResult.ToolCall(
+                                "call-1", "AIsearch", "quota_exhausted", true,
+                                "Error calling tool: 429 QUOTA_USER_DAILY_FREE"))));
+
+        mockMvc.perform(post("/api/v1/chat")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"agentId\":\"1\",\"userId\":\"u1\",\"sessionId\":\"s1\",\"message\":\"hi\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.content").value("搜索配额已用尽，未能联网核实。"))
+                .andExpect(jsonPath("$.data.toolCalls[0].toolName").value("AIsearch"))
+                .andExpect(jsonPath("$.data.toolCalls[0].status").value("quota_exhausted"))
+                .andExpect(jsonPath("$.data.toolCalls[0].error").value(true))
+                .andExpect(jsonPath("$.data.toolCalls[0].output")
+                        .value("Error calling tool: 429 QUOTA_USER_DAILY_FREE"));
     }
 
     @Test

@@ -27,6 +27,10 @@ public interface IChatService {
     List<String> handleMessage(String agentId, String userId, String sessionId, String message,
                                String permissionMode);
 
+    /** P0-1：同步对话并返回工具调用状态，供调用方核验实时信息声明。 */
+    cn.zcj.aether.domain.agent.service.chat.ChatMessageResult handleMessageWithResult(
+            String agentId, String userId, String sessionId, String message, String permissionMode);
+
     /**
      * <p><b>【架构亮点 · 事件驱动统一流式架构】</b><br>
      * 面试举证点：本方法返回 {@code Flowable<RuntimeEvent>}（行23）是贯穿全链路的统一流式原语——

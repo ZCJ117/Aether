@@ -27,10 +27,23 @@ public class ToolResult {
     private boolean error;
 
     /**
+     * 结构化状态：success | error | quota_exhausted。
+     * 供提示词回写、SSE 事件与同步接口透传工具结果是否可被引用为实时数据。
+     */
+    private Status status;
+
+    /**
      * P0-1 新增：错误分类。
      * 为 null 表示成功（error=false），为 VALIDATION 时触发重试计数。
      */
     private ErrorType errorType;
+
+    /** 工具结果状态。 */
+    public enum Status {
+        SUCCESS,
+        ERROR,
+        QUOTA_EXHAUSTED
+    }
 
     /**
      * 工具执行错误类型。
@@ -53,12 +66,21 @@ public class ToolResult {
         GUARDRAIL
     }
 
+    /** 兼容手工构造（未显式设置 status）时的兜底。 */
+    public Status getStatus() {
+        if (status != null) {
+            return status;
+        }
+        return error ? Status.ERROR : Status.SUCCESS;
+    }
+
     public static ToolResult success(String toolCallId, String toolName, String content) {
         return ToolResult.builder()
                 .toolCallId(toolCallId)
                 .toolName(toolName)
                 .content(content)
                 .error(false)
+                .status(Status.SUCCESS)
                 .build();
     }
 
@@ -68,6 +90,7 @@ public class ToolResult {
                 .toolName(toolName)
                 .content(errorMsg)
                 .error(true)
+                .status(Status.ERROR)
                 .errorType(ErrorType.EXECUTION)
                 .build();
     }
@@ -81,7 +104,20 @@ public class ToolResult {
                 .toolName(toolName)
                 .content(errorMsg)
                 .error(true)
+                .status(Status.ERROR)
                 .errorType(errorType)
+                .build();
+    }
+
+    /** 工具配额耗尽（如搜索接口返回 429 QUOTA_USER_DAILY_FREE）。 */
+    public static ToolResult quotaExhausted(String toolCallId, String toolName, String content) {
+        return ToolResult.builder()
+                .toolCallId(toolCallId)
+                .toolName(toolName)
+                .content(content)
+                .error(true)
+                .status(Status.QUOTA_EXHAUSTED)
+                .errorType(ErrorType.EXECUTION)
                 .build();
     }
 }

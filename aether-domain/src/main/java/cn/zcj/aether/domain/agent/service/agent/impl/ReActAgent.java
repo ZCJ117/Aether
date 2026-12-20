@@ -3,6 +3,8 @@ package cn.zcj.aether.domain.agent.service.agent.impl;
 import cn.zcj.aether.domain.agent.service.agent.checkpoint.CheckpointCollector;
 import cn.zcj.aether.domain.agent.service.agent.checkpoint.CheckpointData;
 import cn.zcj.aether.domain.agent.service.agent.core.*;
+import cn.zcj.aether.domain.agent.service.agent.guardrail.RealtimeClaimGuard;
+import cn.zcj.aether.domain.agent.service.agent.guardrail.SisterVoiceGuard;
 import cn.zcj.aether.domain.agent.service.agent.hook.AgentHook;
 import cn.zcj.aether.domain.agent.service.agent.hook.HookContext;
 import cn.zcj.aether.domain.agent.service.agent.hook.HookPoint;
@@ -117,6 +119,12 @@ public class ReActAgent extends BaseAgent {
 
     private Instant startTime;
 
+    /** 本次执行内是否拿到过成功的联网检索类工具结果——供输出侧实时信息声明守卫判定。 */
+    private boolean executionHasSuccessfulWebToolResult;
+
+    /** 本次执行内是否拿到过成功的工作区/文件类工具结果——供输出侧实时信息声明守卫判定。 */
+    private boolean executionHasSuccessfulWorkspaceToolResult;
+
     public ReActAgent(AgentConfig config,
                       ChatModel chatModel,
                       ModelInvoker modelInvoker,
@@ -145,6 +153,8 @@ public class ReActAgent extends BaseAgent {
     public Flowable<RuntimeEvent> execute(RuntimeContext ctx) {
         return Flowable.create(emitter -> {
             startTime = Instant.now();
+            executionHasSuccessfulWebToolResult = false;
+            executionHasSuccessfulWorkspaceToolResult = false;
             try {
                 // P1 容错：将 AgentState 与上下文压缩回调注入 ResilientChatModelExecutor
                 // （供 fallback 冷却使用；使 CONTEXT_COMPRESSION 分支真正执行压缩而非空转）
@@ -219,6 +229,8 @@ public class ReActAgent extends BaseAgent {
         state.interruptControl().reset();
 
         int consecutiveToolFailures = 0;
+        // 整轮模型可见文本（含工具调用轮附带的“我先查一下”等 preamble），供最终守卫统一判定
+        StringBuilder turnVisibleText = new StringBuilder();
 
         while (state.getCurrentTurn() < MAX_TURNS && !config.getCancelToken().isCancelled()
                 && !aborted.get() && !state.interruptControl().isInterrupted()) {
@@ -375,9 +387,48 @@ public class ReActAgent extends BaseAgent {
                     }
                 }
 
-                // 转发模型事件
+                // 输出侧后校验：无成功工具结果却声称"刚查到/已查询/官方公布"→ 追加免责声明；
+                // Agent02（姐姐）所有轮次文本（含工具调用轮 preamble）均做运行时合规兜底改写。
+                String assistantText = modelResult.getFullText();
+                if (assistantText != null) {
+                    turnVisibleText.append(assistantText).append('\n');
+                }
+                String guardDisclaimer = null;
+                boolean sister = SisterVoiceGuard.isSisterAgent(config);
+                boolean sisterFinal = modelResult.getToolCalls().isEmpty() && sister;
+                boolean sisterToolTurn = !modelResult.getToolCalls().isEmpty() && sister;
+                if (sister && assistantText != null) {
+                    SisterVoiceGuard.Result sisterResult = SisterVoiceGuard.enforce(assistantText);
+                    if (sisterResult.changed()) {
+                        assistantText = sisterResult.text();
+                        log.warn("Agent [{}] 输出命中姐姐表达/角色守卫，已改写并追加纠正: roleBreak={}, banned={}",
+                                getId(), sisterResult.roleBreak(), sisterResult.bannedWords());
+                    }
+                }
+                if (modelResult.getToolCalls().isEmpty()
+                        && RealtimeClaimGuard.needsHonestyDisclaimer(turnVisibleText.toString(),
+                                executionHasSuccessfulWebToolResult, executionHasSuccessfulWorkspaceToolResult)) {
+                    guardDisclaimer = RealtimeClaimGuard.disclaimerFor(assistantText);
+                    assistantText = assistantText + guardDisclaimer;
+                    log.warn("Agent [{}] 回答声称已获取实时信息但本次执行无对应成功工具结果，已追加免责声明",
+                            getId());
+                }
+
+                // 姐姐工具调用轮的 preamble 在守卫改写后整段下发；
+                // 真流式下的原始 delta 已在 invokeModelStreaming 暂存且不再透传，避免违规文本先于守卫输出。
+                if (sisterToolTurn && assistantText != null && !assistantText.isEmpty()) {
+                    emitter.onNext(RuntimeEvent.text(assistantText));
+                }
+
+                // 转发模型事件；姐姐的文本增量事件一律丢弃（最终轮在出口统一发出，工具轮已在上方发出守卫后的 preamble）
                 if (modelResult.getEvents() != null) {
-                    modelResult.getEvents().forEach(emitter::onNext);
+                    if (sister) {
+                        modelResult.getEvents().stream()
+                                .filter(e -> e.getType() != RuntimeEvent.EventType.textDelta)
+                                .forEach(emitter::onNext);
+                    } else {
+                        modelResult.getEvents().forEach(emitter::onNext);
+                    }
                 }
 
                 // 存储 assistant 消息
@@ -392,13 +443,20 @@ public class ReActAgent extends BaseAgent {
                             })
                             .toList();
                     messages.add(TurnMessage.assistantWithToolCalls(
-                            modelResult.getFullText(), tcMeta));
-                } else if (modelResult.getFullText() != null && !modelResult.getFullText().isEmpty()) {
-                    messages.add(TurnMessage.assistant(modelResult.getFullText()));
+                            assistantText, tcMeta));
+                } else if (assistantText != null && !assistantText.isEmpty()) {
+                    messages.add(TurnMessage.assistant(assistantText));
                 }
 
                 // ====== Phase 3: Exit Check ======
                 if (modelResult.getToolCalls().isEmpty()) {
+                    if (sisterFinal) {
+                        if (assistantText != null && !assistantText.isEmpty()) {
+                            emitter.onNext(RuntimeEvent.text(assistantText));
+                        }
+                    } else if (guardDisclaimer != null) {
+                        emitter.onNext(RuntimeEvent.text(guardDisclaimer));
+                    }
                     emitter.onNext(RuntimeEvent.done());
                     emitter.onComplete();
                     return;
@@ -458,6 +516,7 @@ public class ReActAgent extends BaseAgent {
 
                 boolean allFailed = true;
                 for (ToolResult result : results) {
+                    recordSuccessfulToolResult(result);
                     // O10: per-tool 失败计数（GUARDRAIL 拦截结果为护栏自身产生，不再累计）；
                     // 成功即复位，保持"连续失败"语义
                     if (result.isError() && result.getErrorType() != ToolResult.ErrorType.GUARDRAIL) {
@@ -478,15 +537,17 @@ public class ReActAgent extends BaseAgent {
                             String terminalMsg = result.getContent()
                                     + "\n\n[系统提示] 该工具已连续 " + valFailCount
                                     + " 次参数校验失败，请放弃此工具调用路径，改用其他方式完成任务。";
+                            String modelTerminalMsg = formatToolResultForModel(result, terminalMsg);
                             emitter.onNext(RuntimeEvent.builder()
                                     .type(RuntimeEvent.EventType.toolResult)
                                     .toolCallId(result.getToolCallId())
                                     .toolName(result.getToolName())
                                     .toolOutput(terminalMsg)
                                     .toolError(true)
+                                    .toolStatus(statusWire(result))
                                     .build());
                             messages.add(TurnMessage.toolResult(
-                                    result.getToolCallId(), result.getToolName(), terminalMsg));
+                                    result.getToolCallId(), result.getToolName(), modelTerminalMsg));
                             allFailed = false; // 不计入 allFailed（已明确告知 LLM 放弃）
                             continue;
                         }
@@ -510,9 +571,12 @@ public class ReActAgent extends BaseAgent {
                             .toolName(result.getToolName())
                             .toolOutput(curatedContent)
                             .toolError(result.isError())
+                            .toolStatus(statusWire(result))
                             .build());
+                    // 错误/配额耗尽状态必须结构化写回提示词，避免模型把失败结果当成已查到的实时数据
                     messages.add(TurnMessage.toolResult(
-                            result.getToolCallId(), result.getToolName(), curatedContent));
+                            result.getToolCallId(), result.getToolName(),
+                            formatToolResultForModel(result, curatedContent)));
                     if (!result.isError()) allFailed = false;
                 }
 
@@ -575,6 +639,28 @@ public class ReActAgent extends BaseAgent {
 
     // ============== 以下方法从原 AgentRuntime 迁移 ==============
 
+    /** 工具结果状态的线上表示：success | error | quota_exhausted。 */
+    static String statusWire(ToolResult result) {
+        ToolResult.Status status = result.getStatus();
+        return status == null ? "error" : status.name().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * 把工具失败状态强制写回模型可见的 tool_result 消息。
+     * 成功结果保持原样；失败/配额耗尽结果附带结构化 status 与禁止引用实时数据的系统提示。
+     */
+    static String formatToolResultForModel(ToolResult result, String content) {
+        if (result.getStatus() == ToolResult.Status.SUCCESS && !result.isError()) {
+            return content;
+        }
+        String status = statusWire(result);
+        return "{\"status\":\"" + status + "\",\"tool\":\"" + result.getToolName() + "\"}\n"
+                + content
+                + "\n[系统提示] 本次工具调用未成功（status=" + status
+                + "），未获得可引用的实时/外部数据。回答中不得声称已查询、已核实或引用实时信息；"
+                + "如涉及实时信息，必须明确告知用户未能联网核实，仅可基于知识截止前的信息给出参考。";
+    }
+
     /**
      * O5: 模型调用入口 —— 按灰度开关 {@code aether.model.invoker.true-streaming} 选择路径。
      *
@@ -621,6 +707,9 @@ public class ReActAgent extends BaseAgent {
         java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
         AtomicReference<ModelInvoker.ModelCallResult> okRef = new AtomicReference<>();
         AtomicReference<Throwable> errRef = new AtomicReference<>();
+        // 姐姐的所有轮次文本（最终回答与工具调用轮 preamble）都需要先经输出守卫再下发：
+        // 流式 delta 不下发，统一由 queryLoop 用守卫改写后的文本发出。
+        boolean deferForGuard = SisterVoiceGuard.isSisterAgent(config);
         try {
             activeModelSub.set(modelInvoker
                     .callWithStreamingAsync(chatModel, messages, instruction, config.getModelRef(),
@@ -628,7 +717,8 @@ public class ReActAgent extends BaseAgent {
                                 // 边收边发：模型 chunk 一到即下推 SSE（FlowableCreate 内部串行化，跨线程安全）
                                 // O5: 中断信号置位后停止下推（外部 interrupt() 可即时停止流输出）
                                 if (!aborted.get() && !emitter.isCancelled()
-                                        && !state.interruptControl().isInterrupted()) {
+                                        && !state.interruptControl().isInterrupted()
+                                        && !deferForGuard) {
                                     emitter.onNext(delta);
                                 }
                             })
@@ -670,7 +760,22 @@ public class ReActAgent extends BaseAgent {
             // doOnCancel 计数（外部取消 dispose）且无错误完成 → 已取消
             return ModelInvoker.ModelCallResult.error("模型流已取消");
         }
-        return okRef.get();
+        ModelInvoker.ModelCallResult result = okRef.get();
+        // 姐姐的 deferredDeltas 一律不在此透传：最终轮由 queryLoop 在出口发出守卫后的整段文本，
+        // 工具调用轮由 queryLoop 对 preamble 守卫改写后发出。
+        return result;
+    }
+
+    /** 记录成功工具结果的证据类型：联网检索类与工作区/文件类分别记账，互不背书。 */
+    private void recordSuccessfulToolResult(ToolResult result) {
+        if (result.getStatus() != ToolResult.Status.SUCCESS || result.isError()) {
+            return;
+        }
+        if (RealtimeClaimGuard.isRealtimeEvidenceTool(result.getToolName())) {
+            executionHasSuccessfulWebToolResult = true;
+        } else if (RealtimeClaimGuard.isWorkspaceEvidenceTool(result.getToolName())) {
+            executionHasSuccessfulWorkspaceToolResult = true;
+        }
     }
 
     private void disposeActiveModelSub(AtomicReference<reactor.core.Disposable> activeModelSub) {
@@ -1030,7 +1135,8 @@ public class ReActAgent extends BaseAgent {
                                             PermissionModes.resolve(ctx), true));
 
                             for (ToolResult result : results) {
-                                String content = result.getContent();
+                                recordSuccessfulToolResult(result);
+                                String content = formatToolResultForModel(result, result.getContent());
                                 state.messagesMutable().add(TurnMessage.toolResult(
                                         result.getToolCallId(), result.getToolName(), content));
                             }

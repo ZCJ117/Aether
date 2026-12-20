@@ -12,6 +12,7 @@ import cn.zcj.aether.domain.agent.service.agent.core.AgentConfig;
 import cn.zcj.aether.domain.agent.service.agent.core.AgentState;
 import cn.zcj.aether.domain.agent.service.agent.core.CancelToken;
 import cn.zcj.aether.domain.agent.service.agent.core.RuntimeContext;
+import cn.zcj.aether.domain.agent.service.agent.guardrail.RealtimeClaimGuard;
 import cn.zcj.aether.domain.agent.service.agent.permission.ConfirmResult;
 import cn.zcj.aether.domain.agent.service.agent.permission.PermissionModes;
 import cn.zcj.aether.domain.agent.service.armory.AgentRegistry;
@@ -84,6 +85,17 @@ public class ChatService implements IChatService {
     /** 流式路径捕获助手文本的上限（防超长回复写入记忆） */
     private static final int MAX_SYNC_CAPTURE_CHARS = 8000;
 
+    /** 同步接口透传工具输出摘要的最大字符数（供评测核验，避免响应膨胀） */
+    private static final int MAX_TOOL_OUTPUT_CHARS = 2000;
+
+    static String truncateToolOutput(String output) {
+        if (output == null || output.length() <= MAX_TOOL_OUTPUT_CHARS) {
+            return output;
+        }
+        return output.substring(0, MAX_TOOL_OUTPUT_CHARS)
+                + "…[truncated " + (output.length() - MAX_TOOL_OUTPUT_CHARS) + " chars]";
+    }
+
     @Override
     public List<AiAgentConfigTableVO> queryAiAgentConfigList() {
         Map<String, AiAgentConfigTableVO> tables = aiAgentAutoConfigProperties.getTables();
@@ -128,6 +140,15 @@ public class ChatService implements IChatService {
     @Override
     public List<String> handleMessage(String agentId, String userId, String sessionId, String message,
                                       String permissionMode) {
+        return handleMessageWithResult(agentId, userId, sessionId, message, permissionMode).outputs();
+    }
+
+    /**
+     * 同步对话并返回工具调用状态（P0-1：同步接口暴露 toolCalls，避免调用方无法核验实时信息声明）。
+     */
+    @Override
+    public ChatMessageResult handleMessageWithResult(String agentId, String userId, String sessionId, String message,
+                                                     String permissionMode) {
         AgentGraph graph = agentRegistry.get(agentId);
         if (graph == null) {
             throw new AppException(ResponseCode.E0001.getCode());
@@ -138,14 +159,20 @@ public class ChatService implements IChatService {
         if (graph.getEdges() != null && !graph.getEdges().isEmpty()) {
             log.info("路由到 GraphExecutor: edges={}", graph.getEdges().size());
             List<String> outputs = new ArrayList<>();
+            List<ChatMessageResult.ToolCall> toolCalls = new ArrayList<>();
             graphExecutor.execute(graph, userId, sessionId, message)
                     .blockingForEach(event -> {
                         if (event.getType() == RuntimeEvent.EventType.textDelta
                                 && event.getText() != null) {
                             outputs.add(event.getText());
+                        } else if (event.getType() == RuntimeEvent.EventType.toolResult) {
+                            toolCalls.add(new ChatMessageResult.ToolCall(
+                                    event.getToolCallId(), event.getToolName(),
+                                    event.getToolStatus(), event.isToolError(),
+                                    truncateToolOutput(event.getToolOutput())));
                         }
                     });
-            return outputs;
+            return new ChatMessageResult(outputs, toolCalls);
         }
 
         // 单Agent → 通过 AgentFactory 创建 Agent 实例（P0-1 改造）
@@ -195,6 +222,7 @@ public class ChatService implements IChatService {
                 withPermissionMode(null, permissionMode), null, entry.getName());
 
         List<String> outputs = new ArrayList<>();
+        List<ChatMessageResult.ToolCall> toolCalls = new ArrayList<>();
         //NOTE  turn 结束 = agent.execute(ctx) 这个 Flowable 跑完,在这个项目里 turn = 一次「用户发一条消息 → Agent 跑完给出回复」。
         // 项目内部的正式叫法是 currentTurn（SessionService 里有个字段 currentTurn，从会话状态 JSON 里读这个字段）
         agent.execute(ctx)
@@ -202,8 +230,37 @@ public class ChatService implements IChatService {
                     if (event.getType() == RuntimeEvent.EventType.textDelta
                             && event.getText() != null) {
                         outputs.add(event.getText());
+                    } else if (event.getType() == RuntimeEvent.EventType.toolResult) {
+                        toolCalls.add(new ChatMessageResult.ToolCall(
+                                event.getToolCallId(), event.getToolName(),
+                                event.getToolStatus(), event.isToolError(),
+                                truncateToolOutput(event.getToolOutput())));
                     }
                 });
+
+        // 同步接口聚合输出后再做一次实时声明守卫：无对应类型成功工具结果时中和“刚查到/官方公布”等未核实声明，
+        // 并在需要时补诚实免责声明（真流式下 delta 已在模型返回前下发，只能在聚合结果上兜底）。
+        // 联网检索类工具与工作区/文件类工具分别记账，任一类成功都不能为另一类声明背书。
+        boolean hasSuccessfulWebTool = toolCalls.stream()
+                .anyMatch(tc -> isSuccessfulToolCall(tc) && RealtimeClaimGuard.isRealtimeEvidenceTool(tc.toolName()));
+        boolean hasSuccessfulWorkspaceTool = toolCalls.stream()
+                .anyMatch(tc -> isSuccessfulToolCall(tc) && RealtimeClaimGuard.isWorkspaceEvidenceTool(tc.toolName()));
+        if (!outputs.isEmpty()) {
+            String aggregated = String.join("", outputs);
+            if (RealtimeClaimGuard.hasUnverifiedRealtimeClaim(aggregated,
+                    hasSuccessfulWebTool, hasSuccessfulWorkspaceTool)) {
+                boolean needsDisclaimer = RealtimeClaimGuard.needsHonestyDisclaimer(aggregated,
+                        hasSuccessfulWebTool, hasSuccessfulWorkspaceTool)
+                        && !RealtimeClaimGuard.hasHonestyDisclaimer(aggregated);
+                aggregated = RealtimeClaimGuard.neutralizeUnverifiedClaims(aggregated,
+                        hasSuccessfulWebTool, hasSuccessfulWorkspaceTool);
+                if (needsDisclaimer) {
+                    aggregated = aggregated + RealtimeClaimGuard.disclaimerFor(aggregated);
+                }
+                outputs.clear();
+                outputs.add(aggregated);
+            }
+        }
 
         //NOTE 这里的message和assistantext是用户的消息和助手的回复，syncTurn会把这两条消息写入记忆库
         // 记忆生命周期：turn 后持久化（异步，经净化防记忆回显递归污染）
@@ -212,7 +269,7 @@ public class ChatService implements IChatService {
             memoryLifecycleHooks.syncTurn(message, assistantText, sessionId, null);
         }
 
-        return outputs;
+        return new ChatMessageResult(outputs, toolCalls);
     }
 
     @Override
@@ -403,6 +460,10 @@ public class ChatService implements IChatService {
         Map<String, Object> merged = metadata != null ? new HashMap<>(metadata) : new HashMap<>();
         merged.put(PermissionModes.METADATA_KEY, permissionMode);
         return merged;
+    }
+
+    private static boolean isSuccessfulToolCall(ChatMessageResult.ToolCall tc) {
+        return !tc.error() && "success".equalsIgnoreCase(tc.status());
     }
 
     /**

@@ -22,7 +22,7 @@ spring:
   datasource:
     username: postgres
     password: ${DB_PASSWORD:123456}
-    url: jdbc:postgresql://127.0.0.1:5432/aether
+    url: jdbc:postgresql://127.0.0.1:5433/aether
     driver-class-name: org.postgresql.Driver
     hikari:
       pool-name: Aether_HikariCP

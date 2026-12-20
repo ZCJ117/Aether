@@ -122,6 +122,9 @@ public class ChatModelNode extends AbstractArmorySupport {
 
         // 构建mcp工具回调
         List<ToolCallback> toolCallbackList = new ArrayList<>();
+        // 记录实际注入模型的原始回调，供 ToolRegistry 按模型可见工具名注册（避免名称不一致）
+        List<ToolCallback> mcpCallbacksForRegistry = new ArrayList<>();
+        List<ToolCallback> skillsCallbacksForRegistry = new ArrayList<>();
 
         if (null != toolMcpList && !toolMcpList.isEmpty()) {
             for (AiAgentConfigTableVO.Module.ChatModel.ToolMcp toolMcp : toolMcpList) {
@@ -137,6 +140,7 @@ public class ChatModelNode extends AbstractArmorySupport {
                     }
                 });
                 toolCallbackList.addAll(List.of(toolCallbacks));
+                mcpCallbacksForRegistry.addAll(List.of(toolCallbacks));
 
                 // D3: 登记 MCP 工具元数据到运行时注册表（供 isToolParallelSafe / refreshTools 使用）
                 if (mcpToolRegistry != null) {
@@ -163,6 +167,7 @@ public class ChatModelNode extends AbstractArmorySupport {
             for (AiAgentConfigTableVO.Module.ChatModel.ToolSkills toolSkills : toolSkillsList) {
                 ToolCallback[] toolCallbacks = toolSkillsCreateService.buildToolCallback(toolSkills);
                 toolCallbackList.addAll(List.of(toolCallbacks));
+                skillsCallbacksForRegistry.addAll(List.of(toolCallbacks));
             }
         }
 
@@ -189,8 +194,9 @@ public class ChatModelNode extends AbstractArmorySupport {
 
         dynamicContext.setChatModel(chatModel);
 
-        // 注册工具到 ToolRegistry（AgentRuntime → ToolExecutor 调用链路）
-        registerToolsToRegistry(toolMcpList, toolSkillsList);
+        // 注册工具到 ToolRegistry（AgentRuntime → ToolExecutor 调用链路），
+        // 复用注入模型的原始回调，保证工具名与 ToolDefinition 一致且避免重复建连
+        registerToolsToRegistry(mcpCallbacksForRegistry, skillsCallbacksForRegistry);
 
         // 校验工具定义就绪
         validateToolDefinitions(toolCallbackList);
@@ -316,29 +322,29 @@ public class ChatModelNode extends AbstractArmorySupport {
      * 没有注册，LLM 返回的 tool_call 将因 "Tool not found" 而失败。
      */
     private void registerToolsToRegistry(
-            List<AiAgentConfigTableVO.Module.ChatModel.ToolMcp> toolMcpList,
-            List<AiAgentConfigTableVO.Module.ChatModel.ToolSkills> toolSkillsList) {
+            List<ToolCallback> mcpCallbacks,
+            List<ToolCallback> skillsCallbacks) {
 
-        if (toolMcpList != null) {
-            for (AiAgentConfigTableVO.Module.ChatModel.ToolMcp toolMcp : toolMcpList) {
+        if (mcpCallbacks != null) {
+            for (ToolCallback callback : mcpCallbacks) {
                 try {
-                    Tool tool = mcpToolAdapter.adapt(toolMcp);
+                    Tool tool = mcpToolAdapter.adapt(callback);
                     toolRegistry.register(tool);
                     log.info("MCP 工具已注册: {}", tool.name());
                 } catch (Exception e) {
-                    log.error("MCP 工具注册失败: {}", extractMcpName(toolMcp), e);
+                    log.error("MCP 工具注册失败: {}", callbackName(callback), e);
                 }
             }
         }
 
-        if (toolSkillsList != null) {
-            for (AiAgentConfigTableVO.Module.ChatModel.ToolSkills toolSkills : toolSkillsList) {
+        if (skillsCallbacks != null) {
+            for (ToolCallback callback : skillsCallbacks) {
                 try {
-                    Tool tool = skillsToolAdapter.adapt(toolSkills);
+                    Tool tool = skillsToolAdapter.adapt(callback);
                     toolRegistry.register(tool);
                     log.info("Skills 工具已注册: {}", tool.name());
                 } catch (Exception e) {
-                    log.error("Skills 工具注册失败: type={} path={}", toolSkills.getType(), toolSkills.getPath(), e);
+                    log.error("Skills 工具注册失败: {}", callbackName(callback), e);
                 }
             }
         }
@@ -390,6 +396,18 @@ public class ChatModelNode extends AbstractArmorySupport {
             }
         }
         return specs;
+    }
+
+    private String callbackName(ToolCallback callback) {
+        try {
+            var def = callback.getToolDefinition();
+            if (def != null && def.name() != null) {
+                return def.name();
+            }
+        } catch (Exception ignored) {
+            // 定义读取失败时退回占位名
+        }
+        return "unknown";
     }
 
     private String extractMcpName(AiAgentConfigTableVO.Module.ChatModel.ToolMcp toolMcp) {

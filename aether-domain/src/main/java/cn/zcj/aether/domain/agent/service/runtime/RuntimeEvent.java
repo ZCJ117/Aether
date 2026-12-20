@@ -17,6 +17,7 @@ public class RuntimeEvent {
     private String toolInput;             // toolCall
     private String toolOutput;            // toolResult
     private boolean toolError;            // toolResult
+    private String toolStatus;            // toolResult: success | error | quota_exhausted
     private String compactSummary;        // compactBoundary
     private int turnCount;                // turnComplete
     private String errorMessage;          // error

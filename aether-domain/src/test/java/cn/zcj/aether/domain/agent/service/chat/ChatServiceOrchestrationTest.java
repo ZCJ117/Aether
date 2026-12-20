@@ -244,4 +244,53 @@ class ChatServiceOrchestrationTest {
 
         verify(sessionService).restoreSession(eq(agent), eq("s1"));
     }
+
+    @Test
+    void syncGuardStillNeutralizesRealtimeClaimAfterWorkspaceToolSuccess() {
+        when(agentRegistry.get("a1")).thenReturn(singleAgentGraph());
+        when(agent.execute(any(RuntimeContext.class))).thenReturn(Flowable.just(
+                RuntimeEvent.text("我刚查到的官方公布门票 100 元。"),
+                toolResultEvent("list_directory", "success")));
+
+        ChatMessageResult result = service.handleMessageWithResult("a1", "u1", "s1", "查门票", null);
+        String output = String.join("", result.outputs());
+        assertTrue(output.contains("未能成功调用联网工具核实"),
+                "工作区工具成功不能为联网实时声明背书");
+        assertTrue(output.contains("（未经核实）"));
+    }
+
+    @Test
+    void syncGuardKeepsWorkspaceClaimBackedByWorkspaceTool() {
+        when(agentRegistry.get("a1")).thenReturn(singleAgentGraph());
+        String text = "我已扫描工作区，目录里只有 a.txt。";
+        when(agent.execute(any(RuntimeContext.class))).thenReturn(Flowable.just(
+                RuntimeEvent.text(text),
+                toolResultEvent("list_directory", "success")));
+
+        ChatMessageResult result = service.handleMessageWithResult("a1", "u1", "s1", "看文件", null);
+        assertEquals(List.of(text), result.outputs());
+    }
+
+    @Test
+    void syncGuardKeepsRealtimeClaimBackedByWebTool() {
+        when(agentRegistry.get("a1")).thenReturn(singleAgentGraph());
+        String text = "我刚查到的官方公布门票 100 元。";
+        when(agent.execute(any(RuntimeContext.class))).thenReturn(Flowable.just(
+                RuntimeEvent.text(text),
+                toolResultEvent("AIsearch", "success")));
+
+        ChatMessageResult result = service.handleMessageWithResult("a1", "u1", "s1", "查门票", null);
+        assertEquals(List.of(text), result.outputs());
+    }
+
+    private static RuntimeEvent toolResultEvent(String toolName, String status) {
+        return RuntimeEvent.builder()
+                .type(RuntimeEvent.EventType.toolResult)
+                .toolCallId("call-1")
+                .toolName(toolName)
+                .toolStatus(status)
+                .toolError(false)
+                .toolOutput("out")
+                .build();
+    }
 }

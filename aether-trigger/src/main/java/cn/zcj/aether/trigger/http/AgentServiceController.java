@@ -177,12 +177,23 @@ public class AgentServiceController implements IAgentService {
                 sessionId = chatService.createSession(requestDTO.getAgentId(), requestDTO.getUserId());
             }
 
-            List<String> messages = chatService.handleMessage(
+            cn.zcj.aether.domain.agent.service.chat.ChatMessageResult result = chatServiceImpl.handleMessageWithResult(
                     requestDTO.getAgentId(), requestDTO.getUserId(), sessionId, requestDTO.getMessage(),
                     requestDTO.getPermissionMode());
 
             ChatResponseDTO responseDTO = new ChatResponseDTO();
-            responseDTO.setContent(String.join("", messages));
+            responseDTO.setContent(String.join("", result.outputs()));
+            List<ToolCallStatusDTO> toolCallDTOs = new ArrayList<>();
+            for (cn.zcj.aether.domain.agent.service.chat.ChatMessageResult.ToolCall tc : result.toolCalls()) {
+                ToolCallStatusDTO dto = new ToolCallStatusDTO();
+                dto.setToolCallId(tc.toolCallId());
+                dto.setToolName(tc.toolName());
+                dto.setStatus(tc.status());
+                dto.setError(tc.error());
+                dto.setOutput(tc.output());
+                toolCallDTOs.add(dto);
+            }
+            responseDTO.setToolCalls(toolCallDTOs);
 
             return Response.<ChatResponseDTO>builder()
                     .code(ResponseCode.SUCCESS.getCode())
@@ -524,6 +535,9 @@ public class AgentServiceController implements IAgentService {
                     payload.put("toolName", event.getToolName());
                     payload.put("toolOutput", event.getToolOutput());
                     payload.put("toolError", event.isToolError());
+                    if (event.getToolStatus() != null) {
+                        payload.put("toolStatus", event.getToolStatus());
+                    }
                 }
                 case compactBoundary ->
                     payload.put("summary", event.getCompactSummary());

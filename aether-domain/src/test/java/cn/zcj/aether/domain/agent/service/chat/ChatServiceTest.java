@@ -19,6 +19,16 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class ChatServiceTest {
 
+    @Test
+    void toolOutputIsTruncatedForSyncEvidence() {
+        String longOutput = "x".repeat(2500);
+        String truncated = ChatService.truncateToolOutput(longOutput);
+        assertTrue(truncated.startsWith("x".repeat(2000)));
+        assertTrue(truncated.contains("truncated 500 chars"));
+        assertEquals("short", ChatService.truncateToolOutput("short"));
+        assertNull(ChatService.truncateToolOutput(null));
+    }
+
     // ==================== 路由决策测试 ====================
 
     @Test

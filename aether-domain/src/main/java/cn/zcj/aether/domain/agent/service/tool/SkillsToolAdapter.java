@@ -28,22 +28,35 @@ public class SkillsToolAdapter {
     private ToolSkillsCreateService toolSkillsCreateService;
 
     public Tool adapt(AiAgentConfigTableVO.Module.ChatModel.ToolSkills toolSkills) {
-        String toolName = deriveName(toolSkills);
+        String derivedName = deriveName(toolSkills);
 
         // 在 adapt 时构建 ToolCallback（复用，不在每次 call 时重建）
         ToolCallback[] toolCallbacks;
         try {
             toolCallbacks = toolSkillsCreateService.buildToolCallback(toolSkills);
         } catch (Exception e) {
-            log.error("Failed to build ToolCallback for skill: {}", toolName, e);
-            return createErrorTool(toolName, e.getMessage());
+            log.error("Failed to build ToolCallback for skill: {}", derivedName, e);
+            return createErrorTool(derivedName, e.getMessage());
         }
 
         if (toolCallbacks == null || toolCallbacks.length == 0) {
-            return createErrorTool(toolName, "No ToolCallback available");
+            return createErrorTool(derivedName, "No ToolCallback available");
         }
 
-        ToolCallback callback = toolCallbacks[0];
+        return adapt(toolCallbacks[0], toolSkills, derivedName);
+    }
+
+    /**
+     * 直接适配注入给 LLM 的原始 ToolCallback，工具名取自 ToolDefinition，
+     * 确保模型返回的 tool_call name 与 ToolRegistry 注册名一致。
+     */
+    public Tool adapt(ToolCallback callback) {
+        return adapt(callback, null, "skill");
+    }
+
+    private Tool adapt(ToolCallback callback,
+            AiAgentConfigTableVO.Module.ChatModel.ToolSkills toolSkills, String fallbackName) {
+        String toolName = resolveCallbackName(callback, fallbackName);
 
         // O9: adapt 时从 skill ToolCallback 的 ToolDefinition 提取真实 inputSchema 并缓存
         //（替代硬编码 {"query":string} 固定 schema），使校验与 Schema 提示对 Skills 工具真实生效
@@ -77,6 +90,18 @@ public class SkillsToolAdapter {
                 return true; // Skills 工具通常是只读搜索，并发安全
             }
         };
+    }
+
+    private String resolveCallbackName(ToolCallback callback, String fallbackName) {
+        try {
+            var def = callback.getToolDefinition();
+            if (def != null && def.name() != null && !def.name().isBlank()) {
+                return def.name();
+            }
+        } catch (Exception ignored) {
+            // 定义读取失败时回退派生名
+        }
+        return fallbackName;
     }
 
     private String deriveName(AiAgentConfigTableVO.Module.ChatModel.ToolSkills toolSkills) {
@@ -120,6 +145,9 @@ public class SkillsToolAdapter {
             }
         } catch (Exception ignored) {
             // 定义读取失败时回退占位描述
+        }
+        if (toolSkills == null) {
+            return "Skills tool: " + toolName;
         }
         return "Skills tool: " + toolSkills.getType() + " @ " + toolSkills.getPath();
     }

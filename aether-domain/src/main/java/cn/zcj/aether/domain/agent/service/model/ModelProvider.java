@@ -103,6 +103,9 @@ public interface ModelProvider {
             .defaultOptions(OpenAiChatOptions.builder()
                 .model(config.getModelId())
                 .toolCallbacks(toolCallbacks)
+                // 工具执行统一交给 ReActAgent → ToolExecutor，禁止 Spring AI 在模型调用内部直接执行工具，
+                // 否则 MCP/Skills 调用会绕过权限校验、状态回写、SSE 事件与同步接口工具证据。
+                .internalToolExecutionEnabled(false)
                 .build())
             .build();
     }
